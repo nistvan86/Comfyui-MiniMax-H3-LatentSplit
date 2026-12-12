@@ -57,6 +57,14 @@ source image → MiniMax H3 Image to Video (first stage, full length) → Split 
 - the final Append output is the complete stitched latent;
 - generate the first stage at a small size/short length, then re-sample chunk by chunk at the upscaled resolution with bounded VRAM.
 
+### Sequential re-sampling with a fixed beginning and soft tail
+
+Enable `editable_only` on Split and set `fixed_prefix` to the part of `overlap` to preserve from the previous result. The interior editable length is `chunk_length - overlap`. The remaining `overlap - fixed_prefix` frames form the soft tail. For example, `136 / 34 / 17` gives a 17-frame fixed beginning, a 102-frame editable middle, and a 17-frame soft tail.
+
+Connect Extract's latent and conditioning to Anchor, then send Anchor's latent and conditioning to the sampler. Anchor applies a temporal denoise mask to both video and audio. The tail comes from the extracted input and its mask tapers to `tail_denoise` (default `0.25`). The first chunk is editable from frame 0, and the last chunk stays editable through the end.
+
+Send the sampled window to Append. Its `latent` output is just the finished chunk for this iteration, ready to decode or save. Carry only Append's `next_context` output through the loop into Anchor's `previous_result`, and leave Append's `segment_source` unconnected. The context contains just the fixed prefix for the next window. To assemble the full video without accumulating latents, save each finished chunk in index order and join the exports.
+
 ### Independent parallel re-sampling (chunks independent, can run in parallel)
 
 ```

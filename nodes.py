@@ -390,9 +390,13 @@ class MiniMaxH3LatentSplit(io.ComfyNode):
                 io.Int.Input("chunk_length", default=136, min=17, max=100000, step=17,
                              tooltip="Target pixel frames per chunk (at 24 fps). MUST be a multiple of 17 (one keyframe grid step) so the realized length exactly equals this value. 136 = ~5.7s, 153 = ~6.4s."),
                 io.Int.Input("overlap", default=17, min=0, max=100000, step=17,
-                             tooltip="Pixel frames of overlap between consecutive chunks. MUST be a multiple of 17; recommended 17 (one keyframe grid step) for clean cross-chunk continuity. Larger overlap blends smoother but re-samples the overlap region twice."),
+                             tooltip="Shared pixel frames between consecutive chunks, in multiples of 17. In editable_only mode this is the fixed prefix plus the soft tail."),
                 io.Boolean.Input("resize_conditioning", default=False,
                                  tooltip="Resize keyframe video latents to the target latent's spatial size when they differ. OFF by default: re-encode your conditioning at the target (upscaled) size instead - e.g. run a new 'MiniMax H3 Image to Video' with the upscaled width/height - because bilinearly resizing keyframe latents in latent space breaks the model's 2x2 patch structure and paints a grid pattern into the output. Only enable this as a fallback to avoid a hard error when you cannot re-encode the conditioning."),
+                io.Boolean.Input("editable_only", default=False, optional=True,
+                                 tooltip="Use Anchor to prepare a fixed beginning and soft tail, then have Append keep only the editable range of each chunk."),
+                io.Int.Input("fixed_prefix", default=17, min=0, max=100000, step=17, optional=True,
+                             tooltip="In editable_only mode, frames copied from the finished result at the start of each later chunk. The rest of the overlap is the soft tail."),
             ],
             outputs=[
                 io.Latent.Output("latents",
@@ -421,11 +425,13 @@ class MiniMaxH3LatentSplit(io.ComfyNode):
         return True
 
     @classmethod
-    def execute(cls, latent, chunk_length, overlap, conditioning=None, resize_conditioning=False) -> io.NodeOutput:
+    def execute(cls, latent, chunk_length, overlap, conditioning=None, resize_conditioning=False, editable_only=False, fixed_prefix=17) -> io.NodeOutput:
         if chunk_length % 17 != 0:
             raise ValueError(f"chunk_length must be a multiple of 17 (the model's keyframe grid step); got {chunk_length}")
         if overlap % 17 != 0:
             raise ValueError(f"overlap must be a multiple of 17 (the model's keyframe grid step); got {overlap}")
+        if editable_only and (fixed_prefix % 17 != 0 or not 0 <= fixed_prefix <= overlap):
+            raise ValueError("fixed_prefix must be a multiple of 17 between 0 and overlap")
         samples = latent["samples"]
         if not is_h3_av_latent(samples):
             raise ValueError("MiniMaxH3LatentSplit expects a MiniMax H3 AV latent (nested video [B,24,T,H,W] + audio [B,32,2,T])")
@@ -477,6 +483,13 @@ class MiniMaxH3LatentSplit(io.ComfyNode):
             "video_tokens": [[k0, k1] for k0, _, k1, _ in bounds],
             "audio_tokens": [list(audio_range(f0, f1)) for _, f0, _, f1 in bounds],
         }
+        if editable_only:
+            # Each later window owns frames from the end of its fixed prefix.
+            cuts = [0] + [start + fixed_prefix for start in starts[1:]] + [frame_count]
+            segments_meta["finished_tokens"] = [
+                ((tokens_for_frames(f0), tokens_for_frames(f1)), audio_range(f0, f1))
+                for f0, f1 in zip(cuts, cuts[1:])
+            ]
 
         conds = None
         if conditioning is not None:
@@ -722,15 +735,14 @@ class MiniMaxH3LatentAppend(io.ComfyNode):
                 "latent for auto-loop flows that stitch one segment per iteration. "
                 "segment_source is the result of the previous additions (segments "
                 "0..index-1). segment_add is the current segment, placed at the "
-                "timeline position given by segments_info and index; its overlap with "
-                "the previous segment is cross-faded exactly like 'Concat MiniMax H3 "
-                "Latents', so after the final iteration the accumulated latent equals "
-                "the concat of every segment."
+                "timeline position given by segments_info and index. In the default "
+                "mode the overlap is cross-faded. With an editable_only split, "
+                "outputs the current finished chunk and the fixed context for the next chunk."
             ),
             search_aliases=["h3 append", "append latent", "loop append", "minimax append"],
             inputs=[
-                io.Latent.Input("segment_source",
-                                tooltip="Accumulated latent from previous iterations (segments 0..index-1)."),
+                io.Latent.Input("segment_source", optional=True,
+                                tooltip="Accumulated latent in crossfade mode. Leave unconnected for editable_only or index 0."),
                 io.Latent.Input("segment_add",
                                 tooltip="Current segment (index) to append, e.g. the 'Extract MiniMax H3 Latent' output after re-sampling."),
                 io.Int.Input("index", default=0, min=0, max=100000, step=1,
@@ -740,12 +752,14 @@ class MiniMaxH3LatentAppend(io.ComfyNode):
             ],
             outputs=[
                 io.Latent.Output("latent",
-                                 tooltip="Accumulated latent with segment_add appended. Feed back into segment_source on the next iteration."),
+                                 tooltip="Accumulated latent in crossfade mode, or just this iteration's finished chunk in editable_only mode."),
+                io.Latent.Output("next_context",
+                                 tooltip="Fixed context for the next iteration in editable_only mode. Feed this into Anchor's previous_result."),
             ],
         )
 
     @classmethod
-    def execute(cls, segment_source, segment_add, index, segments_info) -> io.NodeOutput:
+    def execute(cls, segment_source=None, segment_add=None, index=0, segments_info=None) -> io.NodeOutput:
         if segments_info is None:
             raise ValueError("MiniMaxH3LatentAppend needs the split's 'segments_info' input")
         starts = segments_info.get("starts")
@@ -763,6 +777,24 @@ class MiniMaxH3LatentAppend(io.ComfyNode):
         aa = add.tensors[1]
         if av.shape[0] != 1:
             raise ValueError("MiniMaxH3LatentAppend expects batch-1 segments")
+        finished = segments_info.get("finished_tokens")
+        if finished is not None:
+            (v0, v1), (a0, a1) = finished[index]
+            gv, ga = vtoks[index][0], atoks[index][0]
+            if v1 - gv > av.shape[2] or a1 - ga > aa.shape[-1]:
+                raise ValueError(f"sampled segment {index} does not cover its finished range")
+            video = av[:, :, v0 - gv:v1 - gv].clone()
+            audio = aa[..., a0 - ga:a1 - ga].clone()
+            next_context = None
+            if index + 1 < len(finished):
+                next_v, next_a = vtoks[index + 1][0], atoks[index + 1][0]
+                if next_v < v1:
+                    # The next prefix can include part of this window's fixed prefix.
+                    pv = av[:, :, next_v - gv:v1 - gv].clone()
+                    pa = aa[..., next_a - ga:a1 - ga].clone()
+                    next_context = {"samples": comfy.nested_tensor.NestedTensor((pv, pa))}
+            return io.NodeOutput({"samples": comfy.nested_tensor.NestedTensor((video, audio))}, next_context)
+
         lv = av.shape[2]
         la = aa.shape[-1]
         nm = segment_add.get("noise_mask")
@@ -827,7 +859,7 @@ class MiniMaxH3LatentAppend(io.ComfyNode):
             result_a[:, :, :, write_a:write_a + a.shape[-1]] = a
 
         out = {"samples": comfy.nested_tensor.NestedTensor((result_v, result_a))}
-        return io.NodeOutput(out)
+        return io.NodeOutput(out, None)
 
 
 class MiniMaxH3LatentAnchor(io.ComfyNode):
@@ -854,31 +886,41 @@ class MiniMaxH3LatentAnchor(io.ComfyNode):
                 "Wire it between the segment 'conditioning' and the re-sampler, "
                 "feeding 'previous_result' from the previous iteration's 'Append "
                 "MiniMax H3 Latents' output. A no-op for index 0 or when "
-                "'previous_result' is unconnected."
+                "'previous_result' is unconnected. With an editable_only split, connect the "
+                "extracted latent and sample the latent output to hold the prefix fixed and "
+                "softly preserve the tail."
             ),
             search_aliases=["h3 anchor", "anchor keyframe", "seam keyframe", "boundary anchor", "keyframe seam"],
             inputs=[
                 io.Conditioning.Input("conditioning",
                                       tooltip="Current segment's conditioning ('conditioning' output of 'Extract MiniMax H3 Latent')."),
                 io.Latent.Input("previous_result", optional=True,
-                                tooltip="Accumulated latent of the previous iteration ('Append MiniMax H3 Latents' output). Its frame at the current segment's start becomes the new frame-0 keyframe. Leave unconnected for index 0."),
+                                tooltip="Previous Append's 'next_context' in editable_only mode, or its accumulated 'latent' in crossfade mode. Leave unconnected for index 0."),
                 H3_SPLIT_BATCH.Input("segments_info",
                                      tooltip="Segment metadata ('segments_info' output of the same 'Split MiniMax H3 Latent')."),
                 io.Int.Input("index", default=0, min=0, max=100000, step=1,
                              tooltip="Index (0-based) of the current segment."),
                 io.Float.Input("anchor_strength", default=0.999, min=0.0, max=1.0, step=0.01,
-                               tooltip="How much of the re-sampled boundary content the frozen anchor row keeps: 1.0 = exact content (hardest anchor), 0.999 = model default, lower values mix in noise and weaken the anchor, 0.0 = pure noise (no anchoring)."),
+                               tooltip="In crossfade mode, how much of the re-sampled boundary frame to keep in the anchor keyframe. Lower values mix in more noise."),
+                io.Latent.Input("latent", optional=True,
+                                tooltip="Current extracted segment. Required when Split uses editable_only mode."),
+                io.Float.Input("tail_denoise", default=0.25, min=0.0, max=1.0, step=0.05, optional=True,
+                               tooltip="Denoise mask value at the end of the soft tail. The mask fades from 1 at the editable range toward this value."),
             ],
             outputs=[
                 io.Conditioning.Output("conditioning",
-                                       tooltip="Conditioning with the frame-0 keyframe replaced by the re-sampled boundary frame."),
+                                       tooltip="Conditioning with the new frame-0 keyframe in crossfade mode. Passes through in editable_only mode."),
+                io.Latent.Output("latent", tooltip="Sampler input with the fixed prefix copied in and the temporal denoise mask applied in editable_only mode."),
             ],
         )
 
     @classmethod
-    def execute(cls, conditioning, previous_result=None, segments_info=None, index=0, anchor_strength=0.999) -> io.NodeOutput:
+    def execute(cls, conditioning, previous_result=None, segments_info=None, index=0, anchor_strength=0.999, latent=None, tail_denoise=0.25) -> io.NodeOutput:
+        if segments_info is not None and "finished_tokens" in segments_info:
+            return io.NodeOutput(conditioning, cls._prepare_window(latent, previous_result, segments_info, index, tail_denoise))
+
         if index == 0 or previous_result is None:
-            return io.NodeOutput(conditioning)
+            return io.NodeOutput(conditioning, latent)
 
         starts = segments_info.get("starts")
         if not starts:
@@ -912,7 +954,48 @@ class MiniMaxH3LatentAnchor(io.ComfyNode):
                 nd["minimax_keyframes"] = [anchor_kf]
             nd["minimax_visual_cond_noise_aug"] = aug
             out.append([tensor, nd])
-        return io.NodeOutput(out)
+        return io.NodeOutput(out, latent)
+
+    @staticmethod
+    def _prepare_window(latent, previous_result, segments_info, index, tail_denoise):
+        finished = segments_info["finished_tokens"]
+        if not 0 <= index < len(finished):
+            raise ValueError(f"index {index} out of range (split produced {len(finished)} segments)")
+        if latent is None or not is_h3_av_latent(latent["samples"]):
+            raise ValueError("Connect the extracted MiniMax H3 AV segment to Anchor's latent input")
+        video, audio = latent["samples"].tensors
+        starts = (segments_info["video_tokens"][index][0], segments_info["audio_tokens"][index][0])
+        prev = None
+        if any(start < f0 for start, (f0, _) in zip(starts, finished[index])):
+            if previous_result is None or not is_h3_av_latent(previous_result["samples"]):
+                raise ValueError("Connect the previous Append's next_context to Anchor's previous_result")
+            prev = previous_result["samples"].tensors
+
+        samples, masks = [], []
+        for i, (part, dim, start, (f0, f1)) in enumerate(zip((video, audio), (2, 3), starts, finished[index])):
+            length = part.shape[dim]
+            prefix, editable_end = f0 - start, f1 - start
+            if not 0 <= prefix < editable_end <= length:
+                raise ValueError(f"extracted segment {index} does not cover its editable range")
+            mask = torch.ones(length, device=part.device, dtype=torch.float32)
+            if prefix:
+                fixed = prev[i]
+                if fixed.shape != part.narrow(dim, 0, prefix).shape:
+                    raise ValueError(f"previous_result must be the next_context for segment {index} and match its fixed prefix")
+                part = part.clone()
+                part.narrow(dim, 0, prefix).copy_(fixed)
+                mask[:prefix] = 0
+            if editable_end < length:
+                mask[editable_end:] = torch.linspace(1.0, tail_denoise, length - editable_end + 1, device=mask.device, dtype=mask.dtype)[1:]
+            shape = [1] * part.ndim
+            shape[dim] = length
+            samples.append(part)
+            masks.append(mask.reshape(shape))
+
+        out = dict(latent)
+        out["samples"] = comfy.nested_tensor.NestedTensor(tuple(samples))
+        out["noise_mask"] = comfy.nested_tensor.NestedTensor(tuple(masks))
+        return out
 
 
 class MiniMaxH3SpatialSplit(io.ComfyNode):
