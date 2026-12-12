@@ -57,13 +57,24 @@ source image → MiniMax H3 Image to Video (first stage, full length) → Split 
 - the final Append output is the complete stitched latent;
 - generate the first stage at a small size/short length, then re-sample chunk by chunk at the upscaled resolution with bounded VRAM.
 
-### Sequential re-sampling with a fixed beginning and soft tail
+### Sequential re-sampling with a lead and soft tail
 
-Enable `editable_only` on Split and set `fixed_prefix` to the part of `overlap` to preserve from the previous result. The interior editable length is `chunk_length - overlap`. The remaining `overlap - fixed_prefix` frames form the soft tail. For example, `136 / 34 / 17` gives a 17-frame fixed beginning, a 102-frame editable middle, and a 17-frame soft tail.
+Enable `editable_only` on Split and set `fixed_prefix` to the length of the lead copied from the previous result. The interior editable length is `chunk_length - overlap`. The remaining `overlap - fixed_prefix` frames form the soft tail. For example, `136 / 34 / 17` gives a 17-frame lead, a 102-frame editable middle, and a 17-frame soft tail.
 
 Connect Extract's latent and conditioning to Anchor, then send Anchor's latent and conditioning to the sampler. Anchor applies a temporal denoise mask to both video and audio. The tail comes from the extracted input and its mask tapers to `tail_denoise` (default `0.25`). The first chunk is editable from frame 0, and the last chunk stays editable through the end.
 
+Anchor's `tail_ramp_power` shapes the taper. `1` is linear. Values between `0` and `1` lower the mask sooner, while values above `1` keep more denoise until later in the tail. `0` sets the entire tail to `tail_denoise`.
+
+Anchor ramps up to full denoising across the whole lead. `prefix_ramp_power` defaults to `1` for a linear ramp. Values between `0` and `1` rise sooner, values above `1` rise later, and `0` sets the whole lead to full denoising.
+
+Enable Anchor's `lock_audio` when the video should be re-sampled against the original soundtrack, for example to preserve lip sync. The whole audio window uses the extracted input with a zero denoise mask, while the video keeps its configured mask. The toggle is off by default.
+
 Send the sampled window to Append. Its `latent` output is just the finished chunk for this iteration, ready to decode or save. Carry only Append's `next_context` output through the loop into Anchor's `previous_result`, and leave Append's `segment_source` unconnected. The context contains just the fixed prefix for the next window. To assemble the full video without accumulating latents, save each finished chunk in index order and join the exports.
+
+To include the sampled lead at a join, enable Append's `include_lead` and decode its `latent` output. Set the video merge overlap to `fixed_prefix`. Use `cut_source` to replace the overlapping frames with the sampled lead or `linear_crossfade` to blend them. Skip the merge on the first iteration. The soft tail stays out of the decoded clip, and the latent loop still carries only `next_context`.
+
+See [Editable-window sampling](EDITABLE_WINDOW_WORKFLOW.md) for the upscale blueprint wiring and implementation notes.
+Open the [Denoise Explorer](denoise-explorer.html) locally to compare settings and inspect the mask and merge behavior by frame.
 
 ### Independent parallel re-sampling (chunks independent, can run in parallel)
 

@@ -1,0 +1,377 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MiniMax H3 Denoise Explorer</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #11151a;
+    --panel: #181e25;
+    --line: #303943;
+    --text: #edf2f7;
+    --muted: #a4b3c2;
+    --lead: #6de1c4;
+    --middle: #a5baff;
+    --tail: #ffba83;
+    font: 15px/1.5 system-ui, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); }
+  main { width: min(1240px, 100%); margin: auto; padding: 38px clamp(14px, 4vw, 48px); }
+  h1, h2, p { margin: 0; }
+  h1 { font-size: clamp(29px, 5vw, 48px); letter-spacing: -.05em; line-height: 1.1; }
+  h2 { font-size: 15px; font-weight: 650; }
+  header p { color: var(--muted); margin-top: 9px; }
+  .layout { display: grid; grid-template-columns: minmax(230px, 280px) minmax(0, 1fr); gap: 20px; margin-top: 30px; align-items: start; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; }
+  .controls { padding: 18px; }
+  fieldset { border: 0; margin: 0; min-width: 0; padding: 0; }
+  fieldset + fieldset { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 14px; }
+  legend { float: left; width: 100%; color: var(--text); font-weight: 650; margin-bottom: 5px; }
+  .number, .toggle { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 36px; }
+  .number label, .toggle label, .slider label { color: var(--muted); }
+  .slider { margin-top: 8px; }
+  .slider > div { display: flex; gap: 8px; justify-content: space-between; }
+  .slider output, input[type=number], .inspect output { font-variant-numeric: tabular-nums; }
+  input, select { font: inherit; }
+  input[type=number], select { color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 7px; padding: 4px 7px; }
+  input[type=number] { width: 76px; }
+  input[type=range] { width: 100%; height: 22px; accent-color: var(--lead); margin: 2px 0 0; }
+  input[type=checkbox] { accent-color: var(--lead); width: 18px; height: 18px; }
+  label[for=prefix], label[for=leadPower] { color: var(--lead); }
+  label[for=tailStrength], label[for=tailPower] { color: var(--tail); }
+  .merge-label { display: grid; gap: 5px; margin-top: 7px; color: var(--muted); }
+  .plot { min-width: 0; padding: clamp(12px, 3vw, 23px); }
+  .plot-head { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px 14px; }
+  .plot-head label { color: var(--muted); }
+  .plot-head select { margin-left: 5px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 7px 15px; font-size: 12px; color: var(--muted); margin: 13px 0 4px; }
+  .legend span::before { content: ''; display: inline-block; vertical-align: middle; width: 14px; height: 3px; margin-right: 5px; background: var(--swatch); }
+  .legend .guide::before { background: none; border-top: 1px dashed var(--text); }
+  .legend .audio::before { background: none; border-top: 2px dotted var(--muted); }
+  canvas { display: block; width: 100%; height: clamp(205px, 32vw, 280px); touch-action: pan-y; }
+  .inspect { margin: 2px 0 16px; }
+  .inspect output { display: block; color: var(--muted); min-height: 23px; font-size: 13px; }
+  .inspect input { margin-top: 0; }
+  .timeline { border-top: 1px solid var(--line); padding-top: 15px; }
+  .track { display: flex; gap: 2px; min-height: 34px; margin: 7px 0; border-radius: 7px; overflow: hidden; }
+  .track span { min-width: 0; display: grid; place-items: center; overflow: hidden; font-size: 12px; font-weight: 650; white-space: nowrap; }
+  .track .lead { background: color-mix(in srgb, var(--lead) 23%, var(--bg)); color: var(--lead); }
+  .track .middle { background: color-mix(in srgb, var(--middle) 23%, var(--bg)); color: var(--middle); }
+  .track .tail { background: repeating-linear-gradient(135deg, var(--bg), var(--bg) 6px, #302a26 6px, #302a26 9px); color: var(--tail); }
+  .track .prior { background: var(--bg); color: var(--muted); }
+  .timeline p { color: var(--muted); font-size: 13px; }
+  @media (max-width: 780px) { .layout { grid-template-columns: 1fr; } .controls { order: 2; } main { padding-top: 23px; } }
+</style>
+<main>
+  <header>
+    <h1>MiniMax H3 Denoise Explorer</h1>
+    <p>See what each setting changes before you queue an upscale.</p>
+  </header>
+  <div class="layout">
+    <form class="controls panel" id="settings" aria-label="Workflow parameters">
+      <fieldset>
+        <legend>Split</legend>
+        <div class="number"><label for="clip">Clip length, frames</label><input id="clip" type="number" min="1" max="9997" value="532"></div>
+        <div class="number"><label for="chunk">Chunk length</label><input id="chunk" type="number" min="17" max="1020" step="17" value="68"></div>
+        <div class="number"><label for="overlap">Split overlap</label><input id="overlap" type="number" min="0" max="51" step="17" value="34"></div>
+        <div class="number"><label for="prefix">Fixed prefix / lead</label><input id="prefix" type="number" min="0" max="34" step="17" value="17"></div>
+      </fieldset>
+      <fieldset>
+        <legend>Sampler and Anchor</legend>
+        <div class="slider"><div><label for="denoise">Main denoise</label><output for="denoise"></output></div><input id="denoise" type="range" min="0" max="1" step="0.01" value="0.25"></div>
+        <div class="slider"><div><label for="leadPower">Lead ramp power</label><output for="leadPower"></output></div><input id="leadPower" type="range" min="0" max="10" step="0.05" value="2"></div>
+        <div class="slider"><div><label for="tailStrength">Tail denoise</label><output for="tailStrength"></output></div><input id="tailStrength" type="range" min="0" max="1" step="0.01" value="0.1"></div>
+        <div class="slider"><div><label for="tailPower">Tail ramp power</label><output for="tailPower"></output></div><input id="tailPower" type="range" min="0" max="10" step="0.05" value="0.1"></div>
+        <div class="toggle"><label for="lock">Lock source audio</label><input id="lock" type="checkbox" checked></div>
+      </fieldset>
+      <fieldset>
+        <legend>Append and merge</legend>
+        <label class="merge-label" for="merge">Join mode</label>
+        <select id="merge" class="merge-label">
+          <option value="cut_source">Replace lead (cut_source)</option>
+          <option value="linear_crossfade">Crossfade lead</option>
+          <option value="middle">Keep middle only</option>
+        </select>
+      </fieldset>
+    </form>
+    <section class="plot panel" aria-label="Window preview">
+      <div class="plot-head">
+        <h2>Mask across the sampling window</h2>
+        <label for="window">Window <select id="window"></select></label>
+      </div>
+      <div class="legend">
+        <span style="--swatch:var(--lead)">Lead</span><span style="--swatch:var(--middle)">Middle</span><span style="--swatch:var(--tail)">Tail</span>
+        <span class="guide">Main denoise × video mask (guide)</span>
+        <span class="audio">Audio mask</span>
+      </div>
+      <canvas id="chart" role="img" aria-label="Stepped video mask by frame. Use Inspect frame for exact values."></canvas>
+      <div class="inspect">
+        <output for="frame" id="reading"></output>
+        <input id="frame" type="range" min="1" max="68" value="1" aria-label="Inspect frame in the current window">
+      </div>
+      <section class="timeline">
+        <h2>What goes into the video</h2>
+        <div class="track" id="track" aria-label="Merge frame ranges"></div>
+        <p id="mergeNote" aria-live="polite"></p>
+        <p id="audioNote"></p>
+      </section>
+    </section>
+  </div>
+</main>
+<script>
+  const VIDEO_SPANS = [1, 4, 4, 4, 4];
+  const audioBoundary = frame => Math.round(frame * 5 / 3);
+
+  function snapClip(frames) {
+    const blocks = Math.floor(frames / 17);
+    const rest = frames % 17;
+    return blocks * 17 + [0, 1, 5, 9, 13, 17].find(edge => edge >= rest);
+  }
+
+  function makeWindows(clip, chunk, overlap, prefix) {
+    const windows = [];
+    const advance = chunk - overlap;
+    for (let start = 0; ; start += advance) {
+      const end = Math.min(start + chunk, clip);
+      windows.push({ start, end, middle: start === 0 ? 0 : start + prefix,
+        tail: end === clip ? end : start + advance + prefix });
+      if (end === clip) return windows;
+    }
+  }
+
+  function maskAt(part, progress, settings) {
+    if (part === 'lead') return progress ** settings.leadPower;
+    if (part === 'tail') return 1 - (1 - settings.tailStrength) * progress ** settings.tailPower;
+    return 1;
+  }
+
+  function makeTracks(window, settings) {
+    const video = [];
+    for (let frame = window.start, i = 0; frame < window.end; i++) {
+      const end = frame + VIDEO_SPANS[i % VIDEO_SPANS.length];
+      const part = frame < window.middle ? 'lead' : frame < window.tail ? 'middle' : 'tail';
+      video.push({ start: frame, end, part });
+      frame = end;
+    }
+    const sections = [
+      { part: 'lead', start: window.start, end: window.middle },
+      { part: 'middle', start: window.middle, end: window.tail },
+      { part: 'tail', start: window.tail, end: window.end }
+    ];
+    for (const section of sections) {
+      const tokens = video.filter(token => token.part === section.part);
+      tokens.forEach((token, i) => { token.mask = maskAt(section.part, (i + 1) / tokens.length, settings); });
+    }
+    return { video, sections };
+  }
+
+  function audioMaskAt(frame, sections, settings) {
+    if (settings.lock) return 0;
+    const token = Math.floor((frame + 0.5) * 5 / 3);
+    const section = sections.find(s => token >= audioBoundary(s.start) && token < audioBoundary(s.end));
+    if (!section) return 1;
+    const start = audioBoundary(section.start);
+    return maskAt(section.part, (token - start + 1) / (audioBoundary(section.end) - start), settings);
+  }
+
+  const el = id => document.getElementById(id);
+  const form = el('settings');
+  const windowPicker = el('window');
+  const framePicker = el('frame');
+  const canvas = el('chart');
+  const context = canvas.getContext('2d');
+  const sliderIds = ['denoise', 'leadPower', 'tailStrength', 'tailPower'];
+  let state;
+  let geometry;
+
+  function boundedInput(id, min, max, step) {
+    const field = el(id);
+    field.max = max;
+    const value = Number.isFinite(field.valueAsNumber) ? field.valueAsNumber : Number(field.defaultValue);
+    return Math.max(min, Math.min(max, Math.round(value / step) * step));
+  }
+
+  function readSettings() {
+    const chunk = boundedInput('chunk', 17, 1020, 17);
+    const overlap = boundedInput('overlap', 0, chunk - 17, 17);
+    const prefix = boundedInput('prefix', 0, overlap, 17);
+    const clip = snapClip(boundedInput('clip', 1, 9997, 1));
+    const sliders = Object.fromEntries(sliderIds.map(id => [id, Number(el(id).value)]));
+    return { chunk, overlap, prefix, clip, ...sliders, lock: el('lock').checked, merge: el('merge').value };
+  }
+
+  function selectedFrame() {
+    return state.window.start + Number(framePicker.value) - 1;
+  }
+
+  function draw() {
+    const { width, height } = canvas.getBoundingClientRect();
+    if (!width || !height) return;
+    const scale = window.devicePixelRatio || 1;
+    canvas.width = Math.round(width * scale);
+    canvas.height = Math.round(height * scale);
+    context.setTransform(scale, 0, 0, scale, 0, 0);
+    const css = getComputedStyle(document.documentElement);
+    const color = key => css.getPropertyValue('--' + key).trim();
+    const { window: current, video, sections, settings } = state;
+    const left = 36, right = width - 18, top = 14, bottom = height - 31;
+    const x = frame => left + (frame - current.start) / (current.end - current.start) * (right - left);
+    const y = mask => bottom - mask * (bottom - top);
+    geometry = { left, right, top, bottom };
+
+    for (const section of sections) {
+      context.globalAlpha = 0.06;
+      context.fillStyle = color(section.part);
+      context.fillRect(x(section.start), top, x(section.end) - x(section.start), bottom - top);
+    }
+    context.globalAlpha = 1;
+    context.font = '12px system-ui';
+    context.textAlign = 'right';
+    context.textBaseline = 'middle';
+    context.fillStyle = color('muted');
+    for (const mask of [0, 0.25, 0.5, 0.75, 1]) {
+      context.strokeStyle = color('line');
+      context.lineWidth = 1;
+      context.beginPath();
+      context.moveTo(left, y(mask));
+      context.lineTo(right, y(mask));
+      context.stroke();
+      context.fillText(String(mask), left - 7, y(mask));
+    }
+
+    const guide = settings.denoise;
+    context.setLineDash([4, 4]);
+    context.lineWidth = 1;
+    context.strokeStyle = color('text');
+    context.beginPath();
+    video.forEach((token, i) => {
+      const level = y(token.mask * guide);
+      if (i === 0) context.moveTo(x(token.start), level);
+      else context.lineTo(x(token.start), level);
+      context.lineTo(x(token.end), level);
+    });
+    context.stroke();
+
+    context.setLineDash([1, 3]);
+    context.strokeStyle = color('muted');
+    context.lineWidth = 2;
+    context.beginPath();
+    for (const section of sections) {
+      const start = audioBoundary(section.start);
+      const end = audioBoundary(section.end);
+      for (let token = start; token < end; token++) {
+        const level = y(settings.lock ? 0 : maskAt(section.part, (token - start + 1) / (end - start), settings));
+        const from = x(token === start ? section.start : token * 3 / 5);
+        if (section.start === current.start && token === start) context.moveTo(from, level);
+        else context.lineTo(from, level);
+        context.lineTo(x(token + 1 === end ? section.end : (token + 1) * 3 / 5), level);
+      }
+    }
+    context.stroke();
+    context.setLineDash([]);
+
+    const focus = video.find(token => selectedFrame() >= token.start && selectedFrame() < token.end);
+    if (focus) {
+      context.globalAlpha = 0.16;
+      context.fillStyle = color(focus.part);
+      context.fillRect(x(focus.start), top, x(focus.end) - x(focus.start), bottom - top);
+      context.globalAlpha = 1;
+    }
+    video.forEach((token, i) => {
+      context.strokeStyle = color(token.part);
+      context.lineWidth = 2.5;
+      context.beginPath();
+      if (i > 0) context.moveTo(x(token.start), y(video[i - 1].mask));
+      else context.moveTo(x(token.start), y(token.mask));
+      context.lineTo(x(token.start), y(token.mask));
+      context.lineTo(x(token.end), y(token.mask));
+      context.stroke();
+    });
+
+    context.fillStyle = color('muted');
+    context.textAlign = 'left';
+    context.fillText(String(current.start + 1), left, bottom + 13);
+    context.textAlign = 'right';
+    context.fillText(String(current.end), right, bottom + 13);
+    context.textAlign = 'center';
+    context.fillText('Source frame', (left + right) / 2, bottom + 13);
+  }
+
+  function updateInspection() {
+    const frame = selectedFrame();
+    const token = state.video.find(t => frame >= t.start && frame < t.end);
+    const audio = audioMaskAt(frame, state.sections, state.settings);
+    el('reading').textContent = `Frame ${frame + 1} · ${token.part} · video mask ${token.mask.toFixed(3)} · audio mask ${audio.toFixed(3)}`;
+    draw();
+  }
+
+  function updateOutput() {
+    const { sections, settings, window: current } = state;
+    const captions = { lead: { cut_source: 'Replace', linear_crossfade: 'Blend', middle: 'Earlier video' }, middle: 'Append', tail: 'Drop' };
+    const pieces = sections.filter(part => part.start < part.end).map(part => {
+      const span = document.createElement('span');
+      const count = part.end - part.start;
+      span.className = part.part === 'lead' && settings.merge === 'middle' ? 'prior' : part.part;
+      span.style.flex = String(count);
+      const label = part.part === 'lead' ? captions.lead[settings.merge] : captions[part.part];
+      span.textContent = `${label} · ${count}f`;
+      span.title = `${label} frames ${part.start + 1}–${part.end}`;
+      return span;
+    });
+    el('track').replaceChildren(...pieces);
+    const lead = current.middle - current.start;
+    const tail = current.end - current.tail;
+    const middle = current.tail - current.middle;
+    const leadNotes = { cut_source: `Replace the previous ${lead} frames with this lead`,
+      linear_crossfade: `Crossfade this lead over the previous ${lead} frames`, middle: `Keep the ${lead} lead frames already in the video` };
+    const begin = current.start === 0 ? 'First window skips the merge' : lead ? leadNotes[settings.merge] : 'No lead overlap';
+    el('mergeNote').textContent = `${begin} · append ${middle} frames${tail ? ` · discard ${tail} tail frames` : ' · no soft tail'}`;
+    el('audioNote').textContent = settings.lock ? 'Audio stays locked to the source during sampling.' : 'Unlocked audio uses the same regions on its 40 Hz token grid.';
+  }
+
+  function update() {
+    const settings = readSettings();
+    const windows = makeWindows(settings.clip, settings.chunk, settings.overlap, settings.prefix);
+    const index = Math.min(windowPicker.value === '' ? 1 : Number(windowPicker.value), windows.length - 1);
+    if (windowPicker.options.length !== windows.length || windows.some((w, i) => windowPicker.options[i]?.dataset.end !== String(w.end))) {
+      windowPicker.replaceChildren(...windows.map((w, i) => {
+        const label = i === 0 ? 'First' : i === windows.length - 1 ? 'Last' : `#${i + 1}`;
+        const option = new Option(`${label} · ${w.start + 1}–${w.end}`, String(i));
+        option.dataset.end = String(w.end);
+        return option;
+      }));
+    }
+    windowPicker.value = String(index);
+    const current = windows[index];
+    state = { settings, window: current, ...makeTracks(current, settings) };
+    framePicker.max = current.end - current.start;
+    framePicker.value = Math.min(Number(framePicker.value), Number(framePicker.max));
+    sliderIds.forEach(id => { form.querySelector(`output[for=${id}]`).value = settings[id].toFixed(2); });
+    updateOutput();
+    updateInspection();
+  }
+
+  form.addEventListener('submit', event => event.preventDefault());
+  form.addEventListener('input', update);
+  form.addEventListener('change', event => {
+    if (event.target.type !== 'number') return;
+    const settings = readSettings();
+    for (const id of ['clip', 'chunk', 'overlap', 'prefix']) el(id).value = settings[id];
+    update();
+  });
+  windowPicker.addEventListener('change', update);
+  framePicker.addEventListener('input', updateInspection);
+  canvas.addEventListener('pointermove', event => {
+    if (!geometry || event.pointerType === 'touch') return;
+    const position = event.clientX - canvas.getBoundingClientRect().left;
+    const ratio = (position - geometry.left) / (geometry.right - geometry.left);
+    const length = state.window.end - state.window.start;
+    framePicker.value = Math.max(1, Math.min(length, Math.floor(ratio * length) + 1));
+    updateInspection();
+  });
+  new ResizeObserver(draw).observe(canvas);
+  update();
+</script>
+</html>
